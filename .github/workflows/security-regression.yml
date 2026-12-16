@@ -1,7 +1,7 @@
 name: MEA security regression
 on:
   push:
-    branches: [security/prelaunch-hardening]
+    branches: [security/prelaunch-hardening, integration/prelaunch-release-candidate]
   pull_request:
     branches: [main]
   workflow_dispatch:
