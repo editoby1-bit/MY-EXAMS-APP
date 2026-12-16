@@ -85,10 +85,17 @@
   const YEARLY_PRICE        = 900000; // ₦9,000 in kobo
   const EARLY_ADOPTER_CAP   = 100;    // first 100 students
 
+  // Staged only: do not enable until the MEA-compatible backend and pinned key are deployed.
+  const PASS_PUBLIC_KEY_JWK = null;
+  const SIGNED_MEA_ACCESS_REQUIRED = false;
+  const MEA_CHECKOUT_ENABLED = false;
+  let verifiedOfflinePass = null;
+  let passStatusGeneration = 0;
+  let meaCheckoutBusy = false, meaLinkBusy = false, meaDemoBusy = false;
   const S = {
     currentUser: loadSafe(SK.current) || '',
     users:       loadSafe(SK.users, {}),
-    hasAccess:   checkAccess(),
+    get hasAccess() { return checkAccess(); },
     tier:        loadSafe(SK.tier) || 'free',
     freeUsed:    getFreeUsed(),       // lifetime questions used on free tier
     freeSnaps:   getFreeSnaps(),      // lifetime snaps used on free tier
@@ -172,6 +179,8 @@
     checkForSharedSession();
     refreshUpgradeBar();
     renderPlanBadge();
+    void restoreCachedMeaPass().then(refreshMeaPassStatus);
+    window.addEventListener('online',()=>{void refreshMeaPassStatus();});
     // Clear any stale hash on load
     if (window.location.hash) {
       history.replaceState(null, '', window.location.pathname);
@@ -1186,7 +1195,13 @@
      read-only code the student's own device generates for one child. */
   function getClassMembership() { return loadSafe(SK.class); }
   function saveClassMembership(m) { saveSafe(SK.class, m); }
-  function clearClassMembership() { try { localStorage.removeItem(SK.class); } catch (e) {} }
+  function clearClassMembership() {
+    try { localStorage.removeItem(SK.class); } catch (e) {}
+    if (loadSafe(SK.access)?.source==='school') {
+      saveSafe(SK.access,null); saveSafe(SK_SNAP_TOKEN,null); saveSafe(SK.tier,'free'); saveSafe('mea-offline-pass-v1',null);
+      S.tier='free'; verifiedOfflinePass=null; passStatusGeneration++; renderPlanBadge(); refreshUpgradeBar();
+    }
+  }
 
   async function dashApi(action, body) {
     const res = await fetch(API_BASE + '/api/dashboard', {
@@ -1295,14 +1310,16 @@
       const name = document.getElementById('joinClassName').value.trim();
       const pin = document.getElementById('joinClassPin').value.trim();
       if (!classCode || !name || !/^\d{4,6}$/.test(pin)) { showInfoToast('Fill in class code, name, and a 4-6 digit PIN.'); return; }
+      const profile=S.currentUser;
       const btn = document.getElementById('joinClassBtn');
       btn.disabled = true; btn.textContent = 'Joining…';
       try {
         const result = await dashApi('join_class', { classCode, name, pin });
-        saveClassMembership({ classCode, name, pin });
+        if (S.currentUser!==profile) throw Error('Profile changed; rejoin from the current profile.');
+        const seat={classCode:result.classCode || classCode,name:result.name || name};
+        saveClassMembership({...seat,pin});
         if (result.entitlement) {
-          grantAccess(result.entitlement.days, result.entitlement.tier);
-          if (result.snapToken) setSnapPass(result.snapToken, result.snapsLeft);
+          if (!applyMeaEntitlement({...result.entitlement,snapToken:result.snapToken,snapsLeft:result.snapsLeft},'school',seat)) showInfoToast('Joined class. Subscription needs verification.');
         } else {
           showInfoToast('Joined class!');
         }
@@ -1532,6 +1549,7 @@
   }
 
   async function payForBundle(tier, classCode, adminSecret) {
+    if (!MEA_CHECKOUT_ENABLED) { alert('New purchases are disabled in this security preview.'); return; }
     const seats = tier === 'standard' ? Math.max(50, parseInt(document.getElementById('bundleSeats')?.value) || 50) : null;
     const amount = tier === 'standard' ? seats * 200000 : (tier === 'branded' ? 50000000 : 100000000);
     const email = await getEmailViaModal();
@@ -2801,6 +2819,7 @@
 
   /* ════════ PAYWALL ════════ */
   function checkAccess() {
+    if (SIGNED_MEA_ACCESS_REQUIRED) return !!verifiedOfflinePass && hasVerifiedMeaAccess();
     const d = loadSafe(SK.access);
     return !!(d?.expires && new Date(d.expires) > new Date());
   }
@@ -2871,57 +2890,229 @@
     }
   }
 
-  function grantAccess(days, tier) {
-    // Extend from current expiry if still active, not from today
-    const existing = loadSafe(SK.access);
-    const base = (existing?.expires && new Date(existing.expires) > new Date())
-      ? new Date(existing.expires)   // active sub — extend from expiry
-      : new Date();                  // no active sub — start from today
-    const exp = new Date(base);
-    exp.setDate(exp.getDate() + days);
-    // `start` anchors the snap periods: a new payment starts a fresh batch.
-    saveSafe(SK.access, { expires: exp.toISOString(), start: Date.now() });
-    saveSafe(SK.tier, tier || 'student');
-    S.hasAccess = true;
-    S.tier = tier || 'student';
-    E.paywallOverlay.classList.add('hidden');
-    const extendedFrom = existing?.expires && new Date(existing.expires) > new Date()
-      ? ` (extended from your current expiry)` : '';
-    alert(`✅ Access granted until ${exp.toLocaleDateString('en-NG')}${extendedFrom}. Welcome to My Exams App.`);
-  }
-
-  // ⚙️ Same Vercel project as the snap-and-mark API — add a /api/verify-payment
-  // serverless function there (see handoff notes) that calls Paystack's
-  // /transaction/verify/:reference with your SECRET key and returns the
-  // entitlement (tier + days) based on the amount actually paid.
   const API_BASE = 'https://editoby-api.vercel.app';
 
-  // Grants access ONLY after the payment is confirmed server-side against
-  // Paystack — the client-side Paystack callback firing is not sufficient
-  // proof of payment on its own (it can be triggered without a real charge
-  // via devtools), so we never call grantAccess() directly from a Paystack
-  // callback anymore.
-  async function verifyAndGrant(reference, fallbackTier, fallbackDays) {
+  function samePaidPass(a,b) {
+    if (!a || !b || a.app !== b.app || typeof a.snapToken !== 'string' || a.snapToken !== b.snapToken) return false;
+    if (a.app === 'school') return typeof a.classCode === 'string' && typeof a.name === 'string' && a.classCode === b.classCode && a.name === b.name;
+    if (a.app === 'demo') return typeof a.demoCredential === 'string' && a.demoCredential === b.demoCredential;
+    return ['jamb','mea'].includes(a.app) && typeof a.email === 'string' && a.email === b.email;
+  }
+
+  function hasVerifiedMeaAccess() {
+    const cached = verifiedOfflinePass;
+    const current = meaPassForApi();
+    const now = Math.floor(Date.now()/1000);
+    return !!(PASS_PUBLIC_KEY_JWK && cached && samePaidPass(cached.credentials,current) &&
+      cached.token === loadSafe('mea-offline-pass-v1') && cached.claims.iat <= now+60 &&
+      cached.claims.exp > now && cached.claims.offlineUntil > now);
+  }
+
+  async function verifyOfflinePass(token, publicKey = PASS_PUBLIC_KEY_JWK, credentials = meaPassForApi()) {
+    if (!publicKey || typeof token !== 'string' || token.length > 4096) return null;
     try {
-      const res = await fetch(API_BASE + '/api/verify-payment', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ reference })
-      });
-      const data = await res.json().catch(() => ({}));
-      if (res.ok && data.verified) {
-        // Trust the server's determination of tier/days (based on amount
-        // actually paid), not whatever the client thinks it bought.
-        grantAccess(data.days || fallbackDays, data.tier || fallbackTier);
-        if (data.snapToken) setSnapPass(data.snapToken, data.snapsLeft);
-        return true;
+      const parts = token.split('.');
+      if (parts.length !== 3 || parts.some(p => !/^[A-Za-z0-9_-]+$/.test(p))) return null;
+      const decode = p => Uint8Array.from(atob(p.replace(/-/g,'+').replace(/_/g,'/')), c => c.charCodeAt(0));
+      const header = JSON.parse(new TextDecoder().decode(decode(parts[0])));
+      if (header.alg !== 'ES256' || header.kid !== 'pass-v1' || header.typ !== 'JWT') return null;
+      const key = await crypto.subtle.importKey('jwk', publicKey, {name:'ECDSA',namedCurve:'P-256'}, false, ['verify']);
+      const signature = decode(parts[2]);
+      if (signature.length !== 64 || !await crypto.subtle.verify({name:'ECDSA',hash:'SHA-256'}, key, signature, new TextEncoder().encode(parts[0]+'.'+parts[1]))) return null;
+      const claims = JSON.parse(new TextDecoder().decode(decode(parts[1])));
+      const now = Math.floor(Date.now()/1000);
+      const tierAllowed = ['mea','school'].includes(claims.aud) ? ['plus','student'].includes(claims.tier) : claims.aud==='demo' && claims.scope==='mea' && claims.tier==='plus';
+      if (claims.iss !== 'editoby-api' || claims.aud !== credentials?.app || !tierAllowed || !Number.isSafeInteger(claims.exp) || !Number.isSafeInteger(claims.iat) || claims.iat > now + 60 || claims.exp <= now || claims.exp <= claims.iat) return null;
+      if (!credentials || typeof credentials.snapToken !== 'string' ||
+          !/^[A-Za-z0-9_-]{20,64}$/.test(credentials.snapToken) || !/^[a-f0-9]{64}$/.test(claims.sub || '') ||
+          !Number.isSafeInteger(claims.offlineUntil) || claims.offlineUntil <= now ||
+          claims.offlineUntil > claims.exp || claims.offlineUntil <= claims.iat || claims.offlineUntil-claims.iat > 7*86400) return null;
+      let identity;
+      if (credentials.app==='school') {
+        if (typeof credentials.classCode!=='string'||!/^[A-Z0-9-]{4,20}$/.test(credentials.classCode)||typeof credentials.name!=='string'||!credentials.name||credentials.name.length>40||credentials.name.trim()!==credentials.name) return null;
+        identity=['school',credentials.classCode,credentials.name,credentials.snapToken];
+      } else if (credentials.app==='demo') {
+        if (typeof credentials.demoCredential!=='string'||!/^[a-f0-9]{64}$/.test(credentials.demoCredential)) return null;
+        identity=['demo','mea',credentials.demoCredential,credentials.snapToken];
+      } else {
+        if (typeof credentials.email!=='string'||!credentials.email.trim()||credentials.email.length>254) return null;
+        identity=[credentials.app,credentials.email.trim().toLowerCase(),credentials.snapToken];
       }
-      alert('We could not confirm this payment yet. If you were charged, please contact support with reference: ' + reference);
-      return false;
-    } catch (err) {
-      alert('Could not verify payment (network error). If you were charged, please contact support with reference: ' + reference);
+      const binding = new TextEncoder().encode(JSON.stringify(identity));
+      const digest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',binding)), b=>b.toString(16).padStart(2,'0')).join('');
+      if (digest !== claims.sub) return null;
+      return claims;
+    } catch { return null; }
+  }
+
+
+  function validMeaToken(token) {
+    return typeof token === 'string' && /^[A-Za-z0-9_-]{20,64}$/.test(token);
+  }
+
+  function meaPassForApi() {
+    const access = loadSafe(SK.access), token = snapToken();
+    if (!validMeaToken(token)) return undefined;
+    if (access?.source === 'school') {
+      const seat = access.schoolSeat, member = loadSafe(SK.class);
+      if (seat?.classCode === member?.classCode && seat?.name === member?.name && seat?.classCode && seat?.name)
+        return {app:'school',classCode:seat.classCode,name:seat.name,snapToken:token};
+      return undefined;
+    }
+    if (access?.source === 'demo') {
+      const demo = loadSafe('mea-demo-entitlement-v1');
+      return demo?.snapToken === token && /^[a-f0-9]{64}$/.test(demo.credential || '') && Date.parse(demo.expires)>Date.now()
+        ? {app:'demo',demoCredential:demo.credential,snapToken:token} : undefined;
+    }
+    const paid = loadSafe('mea-paid-pass-credentials-v1');
+    if (paid?.app === 'mea' && paid.snapToken === token && typeof paid.email === 'string' && paid.email.trim())
+      return {app:'mea',email:paid.email,snapToken:token};
+    return undefined;
+  }
+
+  function validMeaGrant(data) {
+    return ['plus','student'].includes(data?.tier) && Date.parse(data.expires) > Date.now() &&
+      validMeaToken(data.snapToken) && Number.isSafeInteger(data.snapsLeft) && data.snapsLeft >= 0;
+  }
+
+  // Never extend locally; preserve an active direct purchase when a student
+  // joins a class or redeems a demo. No extra SNAP grant is fabricated.
+  function applyMeaEntitlement(data, source, identity) {
+    if (!validMeaGrant(data)) return false;
+    const old = loadSafe(SK.access), oldToken = snapToken();
+    if (source !== 'paid' && Date.parse(old?.expires)>Date.now() && oldToken &&
+        (!['school','demo'].includes(old.source) || (old.source === 'school' && source === 'demo'))) return true;
+    const access = {expires:data.expires,start:Number.isFinite(Date.parse(data.paidAt || data.issuedAt)) ? Date.parse(data.paidAt || data.issuedAt) : (oldToken===data.snapToken && old?.start || Date.now()),source,
+      ...(source==='school'?{schoolSeat:identity}:{})};
+    const credentialKey = source==='paid' ? 'mea-paid-pass-credentials-v1' : 'mea-demo-entitlement-v1';
+    const credentials = source==='paid' ? {app:'mea',email:identity,snapToken:data.snapToken} : {credential:identity,snapToken:data.snapToken,expires:data.expires};
+    const keys=[credentialKey,SK_SNAP_TOKEN,SK_SNAPS,SK.tier,SK.access];
+    const previous=keys.map(k=>loadSafe(k));
+    const rollback=()=>{keys.forEach((k,i)=>saveSafe(k,previous[i]));return false;};
+    if (source!=='school') {
+      saveSafe(credentialKey,credentials);
+      if (JSON.stringify(loadSafe(credentialKey))!==JSON.stringify(credentials)) return rollback();
+    }
+    setSnapPass(data.snapToken,data.snapsLeft);
+    if (snapToken()!==data.snapToken || loadSafe(SK_SNAPS)?.n!==data.snapsLeft) return rollback();
+    saveSafe(SK.tier,data.tier);
+    saveSafe(SK.access,access);
+    if (JSON.stringify(loadSafe(SK.access))!==JSON.stringify(access) || loadSafe(SK.tier)!==data.tier) return rollback();
+    verifiedOfflinePass=null;
+    passStatusGeneration++;
+    saveSafe('mea-offline-pass-v1',null);
+    S.tier=data.tier;
+    E.paywallOverlay?.classList.add('hidden');
+    renderPlanBadge();
+    refreshUpgradeBar();
+    void refreshMeaPassStatus();
+    return true;
+  }
+
+  async function queryMeaPass(credentials) {
+    const res=await fetch(API_BASE+'/api/pass-status',{method:'POST',headers:{'Content-Type':'application/json'},cache:'no-store',signal:AbortSignal.timeout(8000),body:JSON.stringify(credentials)});
+    if (!res.ok && res.status!==401) throw Error('Pass status unavailable');
+    const status=await res.json();
+    if (typeof status.active!=='boolean' || (!res.ok && status.active)) throw Error('Invalid pass status');
+    if (status.active && (!['plus','student'].includes(status.tier) || !(Date.parse(status.expires)>Date.now()) || (credentials.app==='demo' && status.scope!=='mea'))) throw Error('Invalid pass status');
+    return status;
+  }
+
+  async function restoreCachedMeaPass() {
+    const credentials=meaPassForApi(), token=loadSafe('mea-offline-pass-v1');
+    const claims=await verifyOfflinePass(token,PASS_PUBLIC_KEY_JWK,credentials);
+    if (claims && samePaidPass(credentials,meaPassForApi()) && token===loadSafe('mea-offline-pass-v1')) verifiedOfflinePass={credentials,token,claims};
+  }
+
+  async function refreshMeaPassStatus() {
+    const credentials=meaPassForApi();
+    if (!credentials) return;
+    const generation=++passStatusGeneration;
+    const current=()=>generation===passStatusGeneration && samePaidPass(credentials,meaPassForApi());
+    try {
+      const status=await queryMeaPass(credentials);
+      const claims=status.active?await verifyOfflinePass(status.credential,PASS_PUBLIC_KEY_JWK,credentials):null;
+      if (!current()) return;
+      saveSafe('mea-pass-status-v1',{active:status.active,expires:status.active?status.expires:null,checkedAt:Date.now()});
+      if (claims && claims.exp===Math.floor(Date.parse(status.expires)/1000)) {
+        saveSafe('mea-offline-pass-v1',status.credential);
+        if (loadSafe('mea-offline-pass-v1')===status.credential) verifiedOfflinePass={credentials,token:status.credential,claims};
+      } else if (!status.active || PASS_PUBLIC_KEY_JWK) {
+        verifiedOfflinePass=null;
+        saveSafe('mea-offline-pass-v1',null);
+      }
+      // Advisory only during rollout; never revoke legacy access on outage.
+      if (status.active && current()) {
+        const access=loadSafe(SK.access);
+        if (access?.source) saveSafe(SK.access,{...access,expires:status.expires});
+      }
+      renderPlanBadge();
+      if (SIGNED_MEA_ACCESS_REQUIRED) refreshUpgradeBar();
+    } catch {}
+  }
+
+  async function verifyAndGrant(reference,email,profile) {
+    try {
+      const res=await fetch(API_BASE+'/api/verify-payment',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({reference})});
+      const data=await res.json();
+      if (!res.ok || data.verified!==true || !validMeaGrant(data) || S.currentUser!==profile) throw Error('Unconfirmed payment');
+      const normalized=email.trim().toLowerCase();
+      const status=await queryMeaPass({app:'mea',email:normalized,snapToken:data.snapToken});
+      if (!status.active || status.tier!==data.tier || status.expires!==data.expires || S.currentUser!==profile || !applyMeaEntitlement(data,'paid',normalized)) throw Error('Pass not confirmed');
+      alert('Access confirmed until '+new Date(data.expires).toLocaleDateString('en-NG')+'.');
+      return true;
+    } catch {
+      alert('Could not confirm access. If charged, please contact support with reference: '+reference);
       return false;
     }
+  }
+
+  async function linkMeaExistingPurchase() {
+    if (meaLinkBusy || meaCheckoutBusy) return;
+    const access=loadSafe(SK.access), token=snapToken();
+    if (!validMeaToken(token) || ['school','demo'].includes(access?.source)) return;
+    const profile=S.currentUser;
+    meaLinkBusy=true;
+    try {
+      const email=await getEmailViaModal(true);
+      if (!email) return;
+      const normalized=email.trim().toLowerCase();
+      const status=await queryMeaPass({app:'mea',email:normalized,snapToken:token});
+      if (!status.active || S.currentUser!==profile || snapToken()!==token || ['school','demo'].includes(loadSafe(SK.access)?.source)) throw Error('Pass not confirmed');
+      const balance=await syncSnapCredits();
+      if (!Number.isSafeInteger(balance) || S.currentUser!==profile || snapToken()!==token || !applyMeaEntitlement({...status,snapToken:token,snapsLeft:balance},'paid',normalized)) throw Error('Could not link');
+      showInfoToast('Existing Student Pass linked. No charge.');
+    } catch { alert('Unable to link this purchase. Check the payment email or contact support.'); }
+    finally { meaLinkBusy=false; }
+  }
+
+  async function restoreMeaPurchase() {
+    if (meaLinkBusy || meaCheckoutBusy) return;
+    meaLinkBusy=true;
+    const profile=S.currentUser;
+    try {
+      const email=await getEmailViaModal(true);
+      if (!email) return;
+      const normalized=email.trim().toLowerCase();
+      const reference=(window.prompt('Enter the reference from your latest Student Pass receipt')||'').trim();
+      if (!reference) return;
+      if (!/^[A-Za-z0-9.=-]{1,128}$/.test(reference)) throw Error('Invalid receipt reference');
+      if (!await showConfirmModal('Restore your Student Pass on this device? This uses one of the three device restorations.','Restore','Cancel') || S.currentUser!==profile) return;
+      let pending=loadSafe('mea-pending-restore-v1');
+      if (pending?.email!==normalized || pending.reference!==reference || Date.now()-pending.createdAt>=540000 || !/^[a-f0-9]{64}$/.test(pending?.id||'')) {
+        pending={email:normalized,reference,createdAt:Date.now(),id:Array.from(crypto.getRandomValues(new Uint8Array(32)),b=>b.toString(16).padStart(2,'0')).join('')};
+        saveSafe('mea-pending-restore-v1',pending);
+        if (loadSafe('mea-pending-restore-v1')?.id!==pending.id) throw Error('Storage unavailable');
+      }
+      const response=await fetch(API_BASE+'/api/verify-payment',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({restore:true,app:'mea',email:normalized,reference,restoreId:pending.id})});
+      const data=await response.json();
+      if (!response.ok || data.restored!==true || !validMeaGrant(data) || S.currentUser!==profile) throw Error('Pass not restored');
+      const status=await queryMeaPass({app:'mea',email:normalized,snapToken:data.snapToken});
+      if (!status.active || status.tier!==data.tier || status.expires!==data.expires || S.currentUser!==profile || !applyMeaEntitlement(data,'paid',normalized)) throw Error('Pass not confirmed');
+      saveSafe('mea-pending-restore-v1',null);
+      showInfoToast('Student Pass restored.');
+    } catch { alert('Could not restore the pass. Check your latest receipt or contact support.'); }
+    finally { meaLinkBusy=false; }
   }
 
   /* ════════ EMAIL MODAL (replaces native prompt() for payment email) ════════ */
@@ -2959,7 +3150,7 @@
     });
   }
 
-  function getEmailViaModal() {
+  function getEmailViaModal(existingPurchase = false) {
     return new Promise((resolve) => {
       let overlay = document.getElementById('emailModalOverlay');
       if (overlay) overlay.remove(); // fresh each time, avoids stale listeners
@@ -2977,7 +3168,7 @@
                     padding:1.75rem 1.5rem; max-width:340px; width:100%; box-shadow:0 10px 40px rgba(0,0,0,.5);">
           <h3 style="margin:0 0 .5rem; color:#fff; font-size:1.05rem; font-weight:700;">Enter your email</h3>
           <p style="margin:0 0 1rem; color:var(--text-dim,#9aa5b1); font-size:.85rem; line-height:1.4;">
-            We'll send your payment receipt here.
+            ${existingPurchase ? 'Enter the email you used to pay. No charge will be made.' : "We'll send your payment receipt here."}
           </p>
           <input id="emailModalInput" type="email" inputmode="email" autocomplete="email" placeholder="you@example.com"
                  style="width:100%; box-sizing:border-box; padding:.7rem .85rem; border-radius:9px;
@@ -3013,50 +3204,9 @@
   }
 
   async function upgradeToPlus(mode) {
-    // mode: 'upgrade' = pay difference ₦1,000, keep expiry
-    //       'renew'   = pay full ₦3,500, extend from current expiry
-    const email = await getEmailViaModal();
-    if (!email) return; // cancelled
-
-    const PAYSTACK_KEY = 'pk_live_5d12ee2a90900116dc222107e059a06214c085ff';
-
-    if (mode === 'upgrade') {
-      // Pay ₦1,000 difference — keep existing expiry, just upgrade tier
-      const handler = window.PaystackPop.setup({
-        key: PAYSTACK_KEY, email,
-        amount: 100000, // ₦1,000 in kobo
-        currency: 'NGN',
-        ref: 'MEA-UPGRADE-' + Date.now(),
-        metadata: { custom_fields: [
-          { display_name: 'Plan', variable_name: 'plan', value: 'Upgrade to Student Pass Plus (₦1,000)' },
-        ]},
-        onClose() {},
-        callback(response) {
-          (async () => {
-            const res = await fetch(API_BASE + '/api/verify-payment', {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ reference: response.reference })
-            }).catch(() => null);
-            const data = res ? await res.json().catch(() => ({})) : {};
-            if (!res || !res.ok || !data.verified) {
-              alert('We could not confirm this payment yet. If you were charged, please contact support with reference: ' + response.reference);
-              return;
-            }
-            // Keep existing expiry, just change tier
-            saveSafe(SK.tier, 'plus');
-            S.tier = 'plus';
-            E.paywallOverlay?.classList.add('hidden');
-            alert('✅ Upgraded to Student Pass Plus! Teach Me are now unlocked for your current subscription period.');
-            renderQ(); // re-render to show AI buttons
-          })();
-        }
-      });
-      handler.openIframe();
-    } else {
-      // Renew as Plus — full ₦3,500, extends from current expiry
-      handlePayment('plus', 'quarterly');
-    }
+    // Student Pass already includes Plus; do not sell a zero-day local upgrade.
+    if (mode === 'upgrade') { showInfoToast('Student Pass already includes Plus. Link your existing purchase if needed.'); return; }
+    return handlePayment('student','quarterly');
   }
 
   async function handlePayment(tier, period) {
@@ -3067,10 +3217,15 @@
     if (tier === 'plus') tier = 'student';
 
     const key = tier + '-' + period;
-    if (!['student-quarterly', 'student-yearly', 'jamb-quarterly'].includes(key)) return;
-
+    if (key==='jamb-quarterly') { alert('JAMB-only access is available in Better Scores.'); return; }
+    if (!['student-quarterly', 'student-yearly'].includes(key)) return;
+    if (!MEA_CHECKOUT_ENABLED) { alert('New purchases are disabled in this security preview.'); return; }
+    if (meaCheckoutBusy || meaLinkBusy) return;
+    meaCheckoutBusy=true;
+    const profile=S.currentUser;
+    try {
     const email = await getEmailViaModal();
-    if (!email) return; // cancelled
+    if (!email || S.currentUser!==profile) { meaCheckoutBusy=false; return; }
 
     // Early-adopter price: the server counts spots (by email) so the first
     // 100 students keep ₦2,000 for life, on any device.
@@ -3090,11 +3245,11 @@
       'student-yearly':    'Student Pass — Full Year (₦9,000)',
       'jamb-quarterly':    'JAMB Only (₦1,500/quarter)',
     };
-    const days = { 'student-quarterly': 90, 'student-yearly': 365, 'jamb-quarterly': 90 };
 
     const amount = amounts[key];
     const label  = labels[key];
-    const daysToGrant = days[key];
+    if (S.currentUser!==profile) { meaCheckoutBusy=false; return; }
+    const reference='MEA-'+tier.toUpperCase()+'-'+Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');
 
     const PAYSTACK_KEY = 'pk_live_5d12ee2a90900116dc222107e059a06214c085ff';
     // 🔑 When Paystack approves your account, replace the line above with:
@@ -3105,7 +3260,7 @@
       email,
       amount,
       currency: 'NGN',
-      ref: 'MEA-' + tier.toUpperCase() + '-' + Date.now(),
+      ref: reference,
       metadata: {
         custom_fields: [
           { display_name: 'Plan',   variable_name: 'plan',   value: label },
@@ -3113,17 +3268,21 @@
           { display_name: 'Period', variable_name: 'period', value: period },
         ]
       },
-      onClose() {},
+      onClose() { meaCheckoutBusy=false; },
       callback(response) {
         // Paystack's SDK rejects an `async` function here during its own
         // internal validation (it wants a plain function reference), so we
         // keep this synchronous and run the actual async verification inside.
         (async () => {
-          await verifyAndGrant(response.reference, tier === 'student' ? 'plus' : tier, daysToGrant);
+          try {
+            if (response.reference!==reference) { alert('Unexpected payment reference; contact support.'); return; }
+            await verifyAndGrant(reference,email,profile);
+          } finally { meaCheckoutBusy=false; }
         })();
       }
     });
     handler.openIframe();
+    } catch { meaCheckoutBusy=false; alert('Unable to start checkout.'); }
   }
 
   function handleSchoolEnquiry() {
@@ -4202,23 +4361,27 @@
   // Access codes for testers are checked on the server (they used to be
   // listed here, readable by anyone who viewed the page source).
   async function redeemCode() {
-    const code = (E.accessCodeInput.value||'').trim().toUpperCase();
+    const code=(E.accessCodeInput.value||'').trim().toUpperCase();
     if (!code) { E.accessCodeInput.focus(); return; }
+    if (meaDemoBusy) return;
+    meaDemoBusy=true;
+    const profile=S.currentUser;
     try {
-      const r = await fetch(API_BASE + '/api/verify-payment', { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ redeemCode: true, code }) });
-      const d = await r.json().catch(() => ({}));
-      if (d.ok) {
-        grantAccess(d.days, d.tier);
-        if (d.snapToken) setSnapPass(d.snapToken, d.snapsLeft);
-        return;
+      const existing=loadSafe(SK.access);
+      if (Date.parse(existing?.expires)>Date.now() && snapToken() && existing.source!=='demo') { showInfoToast('Your current access is already active.'); return; }
+      let pending=loadSafe('mea-demo-redemption-pending-v1');
+      if (pending?.code!==code || !/^[a-f0-9]{64}$/.test(pending?.credential||'')) {
+        pending={code,credential:Array.from(crypto.getRandomValues(new Uint8Array(32)),b=>b.toString(16).padStart(2,'0')).join('')};
+        saveSafe('mea-demo-redemption-pending-v1',pending);
+        if (loadSafe('mea-demo-redemption-pending-v1')?.credential!==pending.credential) throw Error('Storage unavailable');
       }
-      E.accessCodeInput.style.borderColor = 'var(--red, #e55)';
-      setTimeout(() => { E.accessCodeInput.style.borderColor = ''; }, 1500);
-      alert(d.error || 'Invalid or expired code.');
-    } catch {
-      alert('No connection. Check your internet and try again.');
-    }
+      const r=await fetch(API_BASE+'/api/verify-payment',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({redeemCode:true,code,app:'mea',demoCredential:pending.credential})});
+      const d=await r.json();
+      if (!r.ok || d.ok!==true || d.demoEntitlement!==true || S.currentUser!==profile || !applyMeaEntitlement(d,'demo',pending.credential)) throw Error('Code could not be confirmed');
+      saveSafe('mea-demo-redemption-pending-v1',null);
+      showInfoToast('Access code confirmed.');
+    } catch { alert('Could not confirm this code. Check the code or connection and retry.'); }
+    finally { meaDemoBusy=false; }
   }
 
   /* ════════ SHARE ════════ */
@@ -4659,6 +4822,7 @@ Be specific to the Nigerian curriculum. Keep it practical and encouraging.`;
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           prompt,
+          paidPass: meaPassForApi(),
           teach: { app: 'mea', v: 1, qType, id: q.id || null, subject: S.subject, exam: examName,
                    question: q.question, options: q.options || null, answer: q.answer ?? null,
                    markingScheme: qType === 'objective' ? null : (q.markingScheme || []).map(p => p.point),
@@ -4729,7 +4893,7 @@ Be specific to the Nigerian curriculum. Keep it practical and encouraging.`;
   function getSnapCredits() {
     if (!snapToken()) return 0;
     const d = loadSafe(SK_SNAPS);
-    return typeof d?.n === 'number' ? d.n : SNAP_QUARTERLY;
+    return typeof d?.n === 'number' ? d.n : 0;
   }
   async function syncSnapCredits() {
     const token = snapToken();
@@ -4738,7 +4902,7 @@ Be specific to the Nigerian curriculum. Keep it practical and encouraging.`;
       const r = await fetch(SNAP_API_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ checkSnaps: true, snapToken: token }) });
       const d = await r.json();
-      if (typeof d.snapsLeft === 'number') { setSnapsLeft(d.snapsLeft); return d.snapsLeft; }
+      if (r.ok && snapToken()===token && Number.isSafeInteger(d.snapsLeft) && d.snapsLeft>=0) { setSnapsLeft(d.snapsLeft); return d.snapsLeft; }
     } catch {}
     return null;
   }
@@ -5186,6 +5350,10 @@ Be specific to the Nigerian curriculum. Keep it practical and encouraging.`;
       badge.innerHTML = `<span>⭐ Student Pass${expStr ? ' · expires ' + expStr : ''}</span><button class="plan-badge-renew" onclick="handlePayment('student','quarterly')">Renew →</button>`;
       badge.className = 'plan-badge plan-plus';
     }
+    if (validMeaToken(snapToken()) && !['school','demo'].includes(access?.source) && (!meaPassForApi() || loadSafe('mea-pass-status-v1')?.active===false)) {
+      const link=document.createElement('button'); link.className='plan-badge-renew'; link.textContent='Link purchase'; link.addEventListener('click',linkMeaExistingPurchase); badge.appendChild(link);
+    }
+    const restore=document.createElement('button'); restore.className='plan-badge-renew'; restore.textContent='Restore purchase'; restore.addEventListener('click',restoreMeaPurchase); badge.appendChild(restore);
     badge.classList.remove('hidden');
   }
 
