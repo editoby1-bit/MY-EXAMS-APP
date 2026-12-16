@@ -2821,6 +2821,7 @@
   function checkAccess() {
     if (SIGNED_MEA_ACCESS_REQUIRED) return !!verifiedOfflinePass && hasVerifiedMeaAccess();
     const d = loadSafe(SK.access);
+    if (d?.source==='school') { const member=loadSafe(SK.class), seat=d.schoolSeat; if (!seat?.classCode || !seat?.name || seat.classCode!==member?.classCode || seat.name!==member?.name) return false; }
     return !!(d?.expires && new Date(d.expires) > new Date());
   }
 
@@ -3019,9 +3020,11 @@
   }
 
   async function restoreCachedMeaPass() {
-    const credentials=meaPassForApi(), token=loadSafe('mea-offline-pass-v1');
+    const credentials=meaPassForApi(), token=loadSafe('mea-offline-pass-v1'), generation=passStatusGeneration;
     const claims=await verifyOfflinePass(token,PASS_PUBLIC_KEY_JWK,credentials);
-    if (claims && samePaidPass(credentials,meaPassForApi()) && token===loadSafe('mea-offline-pass-v1')) verifiedOfflinePass={credentials,token,claims};
+    if (generation!==passStatusGeneration || !samePaidPass(credentials,meaPassForApi()) || token!==loadSafe('mea-offline-pass-v1')) return;
+    verifiedOfflinePass=claims?{credentials,token,claims}:null;
+    if (SIGNED_MEA_ACCESS_REQUIRED) { renderPlanBadge(); refreshUpgradeBar(); }
   }
 
   async function refreshMeaPassStatus() {
@@ -3087,9 +3090,10 @@
   }
 
   async function restoreMeaPurchase() {
-    if (meaLinkBusy || meaCheckoutBusy) return;
+    if (meaLinkBusy || meaCheckoutBusy || meaDemoBusy) return;
     meaLinkBusy=true;
-    const profile=S.currentUser;
+    const profile=S.currentUser, prior=loadSafe(SK.access), priorToken=snapToken();
+    const current=()=>S.currentUser===profile && JSON.stringify(loadSafe(SK.access))===JSON.stringify(prior) && snapToken()===priorToken;
     try {
       const email=await getEmailViaModal(true);
       if (!email) return;
@@ -3097,18 +3101,19 @@
       const reference=(window.prompt('Enter the reference from your latest Student Pass receipt')||'').trim();
       if (!reference) return;
       if (!/^[A-Za-z0-9.=-]{1,128}$/.test(reference)) throw Error('Invalid receipt reference');
-      if (!await showConfirmModal('Restore your Student Pass on this device? This uses one of the three device restorations.','Restore','Cancel') || S.currentUser!==profile) return;
+      if (!await showConfirmModal('Restore your Student Pass on this device? This uses one of the three device restorations.','Restore','Cancel') || !current()) return;
       let pending=loadSafe('mea-pending-restore-v1');
-      if (pending?.email!==normalized || pending.reference!==reference || Date.now()-pending.createdAt>=540000 || !/^[a-f0-9]{64}$/.test(pending?.id||'')) {
+      if (pending?.email!==normalized || pending.reference!==reference || !Number.isFinite(pending.createdAt) || Date.now()<pending.createdAt || Date.now()-pending.createdAt>=540000 || !/^[a-f0-9]{64}$/.test(pending?.id||'')) {
         pending={email:normalized,reference,createdAt:Date.now(),id:Array.from(crypto.getRandomValues(new Uint8Array(32)),b=>b.toString(16).padStart(2,'0')).join('')};
         saveSafe('mea-pending-restore-v1',pending);
         if (loadSafe('mea-pending-restore-v1')?.id!==pending.id) throw Error('Storage unavailable');
       }
-      const response=await fetch(API_BASE+'/api/verify-payment',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({restore:true,app:'mea',email:normalized,reference,restoreId:pending.id})});
+      if (!current() || loadSafe('mea-pending-restore-v1')?.id!==pending.id) throw Error('Restore request not saved');
+      const response=await fetch(API_BASE+'/api/verify-payment',{method:'POST',signal:AbortSignal.timeout(20000),headers:{'Content-Type':'application/json'},body:JSON.stringify({restore:true,app:'mea',email:normalized,reference,restoreId:pending.id})});
       const data=await response.json();
-      if (!response.ok || data.restored!==true || !validMeaGrant(data) || S.currentUser!==profile) throw Error('Pass not restored');
+      if (!response.ok || data.restored!==true || data.app!=='mea' || !validMeaGrant(data) || !Number.isFinite(Date.parse(data.paidAt)) || Date.parse(data.paidAt)>=Date.parse(data.expires) || !current()) throw Error('Pass not restored');
       const status=await queryMeaPass({app:'mea',email:normalized,snapToken:data.snapToken});
-      if (!status.active || status.tier!==data.tier || status.expires!==data.expires || S.currentUser!==profile || !applyMeaEntitlement(data,'paid',normalized)) throw Error('Pass not confirmed');
+      if (!status.active || status.tier!==data.tier || status.expires!==data.expires || !current() || !applyMeaEntitlement(data,'paid',normalized)) throw Error('Pass not confirmed');
       saveSafe('mea-pending-restore-v1',null);
       showInfoToast('Student Pass restored.');
     } catch { alert('Could not restore the pass. Check your latest receipt or contact support.'); }
@@ -4363,7 +4368,7 @@
   async function redeemCode() {
     const code=(E.accessCodeInput.value||'').trim().toUpperCase();
     if (!code) { E.accessCodeInput.focus(); return; }
-    if (meaDemoBusy) return;
+    if (meaDemoBusy || meaCheckoutBusy || meaLinkBusy) return;
     meaDemoBusy=true;
     const profile=S.currentUser;
     try {
@@ -5338,8 +5343,8 @@ Be specific to the Nigerian curriculum. Keep it practical and encouraging.`;
 
     const tier   = loadSafe(SK.tier) || 'free';
     const access = loadSafe(SK.access);
-    const active = access?.expires && new Date(access.expires) > new Date();
-    const exp    = active ? new Date(access.expires) : null;
+    const active = checkAccess();
+    const exp    = active ? new Date(SIGNED_MEA_ACCESS_REQUIRED ? verifiedOfflinePass.claims.exp*1000 : access.expires) : null;
     const expStr = exp ? exp.toLocaleDateString('en-NG', {day:'numeric',month:'short',year:'numeric'}) : '';
 
     if (!active) {

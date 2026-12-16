@@ -13,9 +13,9 @@ function signed(app,identity,patch={}){
 }
 function fixture({answers=[],strict=false,fail=''}={}){
  const store=new Map(),calls=[];
- const cx={Date,TextEncoder,TextDecoder,Uint8Array,atob,crypto:webcrypto,AbortSignal,API_BASE:'https://api.test',SK:{access:'access',tier:'tier',class:'class'},SK_SNAP_TOKEN:'snap',SK_SNAPS:'balance',S:{currentUser:'Ada'},E:{accessCodeInput:{value:'TEST'}},renderPlanBadge(){},refreshUpgradeBar(){},alert(){},showInfoToast(){},
+ const cx={Date,TextEncoder,TextDecoder,Uint8Array,atob,crypto:webcrypto,AbortSignal,API_BASE:'https://api.test',SK:{access:'access',tier:'tier',class:'class'},SK_SNAP_TOKEN:'snap',SK_SNAPS:'balance',S:{currentUser:'Ada'},E:{accessCodeInput:{value:'TEST'}},renderPlanBadge(){},refreshUpgradeBar(){},alert(){},showInfoToast(){},window:{prompt:()=> 'MEA-receipt'},getEmailViaModal:async()=>email,showConfirmModal:async()=>true,
  loadSafe:(k,d=null)=>store.get(k)??d,saveSafe:(k,v)=>{if(k!==fail)store.set(k,v)},snapToken:()=>store.get('snap'),setSnapPass:(t,n)=>{if(fail!=='snap')store.set('snap',t);store.set('balance',{n});},
- fetch:async(url,o)=>{calls.push(JSON.parse(o.body));const a=answers.shift();if(!a)throw Error('offline');return {ok:a.ok??true,status:a.status??200,json:async()=>a.data};}};
+ fetch:async(url,o)=>{calls.push(JSON.parse(o.body));let a=answers.shift();if(typeof a==='function')a=await a();if(!a)throw Error('offline');return {ok:a.ok??true,status:a.status??200,json:async()=>a.data};}};
  vm.createContext(cx);vm.runInContext('const PASS_PUBLIC_KEY_JWK='+JSON.stringify(publicKey.export({format:'jwk'}))+'; const SIGNED_MEA_ACCESS_REQUIRED='+strict+'; let verifiedOfflinePass=null,passStatusGeneration=0,meaLinkBusy=false,meaCheckoutBusy=false,meaDemoBusy=false;\n'+code+'\n'+demo+'\n'+policy,cx);
  return {cx,store,calls};
 }
@@ -30,7 +30,7 @@ test('school rejoin cannot extend expiry; school credentials never include PIN',
  const x=fixture(),seat={classCode:'C-TEST',name:'Ada'};x.store.set('class',{...seat,pin:'1234'});
  assert.equal(x.cx.applyMeaEntitlement(grant,'school',seat),true);assert.equal(x.cx.applyMeaEntitlement(grant,'school',seat),true);
  assert.equal(x.store.get('access').expires,expires);assert.equal(x.cx.meaPassForApi().app,'school');assert.equal(x.cx.meaPassForApi().pin,undefined);
- x.store.set('class',{classCode:'C-OTHER',name:'Ada'});assert.equal(x.cx.meaPassForApi(),undefined);
+ x.store.set('class',{classCode:'C-OTHER',name:'Ada'});assert.equal(x.cx.meaPassForApi(),undefined);assert.equal(x.cx.checkAccess(),false);
 });
 test('active paid pass survives school or demo and failed credential writes do not grant access',()=>{
  const x=fixture();x.cx.applyMeaEntitlement(grant,'paid',email);x.cx.applyMeaEntitlement({...grant,snapToken:'z'.repeat(24)},'demo',secret);assert.equal(x.cx.meaPassForApi().snapToken,token);
@@ -53,3 +53,18 @@ test('payment callback refuses mismatched server payer proof and accepts confirm
  const y=fixture({answers:[{data:{...grant,verified:true}},{data:{active:true,tier:'plus',expires}}]});assert.equal(await y.cx.verifyAndGrant('MEA-test',email,'Ada'),true);assert.equal(y.cx.meaPassForApi().email,email);
 });
 test('preview flags remain off',()=>{assert.match(src,/const SIGNED_MEA_ACCESS_REQUIRED = false;/);assert.match(src,/const MEA_CHECKOUT_ENABLED = false;/);assert.match(src,/const PASS_PUBLIC_KEY_JWK = null;/);});
+
+test('MEA restore keeps retry id on interruption, validates application and exact payer proof',async()=>{
+ const data={...grant,app:'mea',restored:true,paidAt:new Date(Date.now()-1000).toISOString()};
+ const status={active:true,tier:'plus',expires};
+ const x=fixture({answers:[null,{data},{data:status}]});await x.cx.restoreMeaPurchase();await x.cx.restoreMeaPurchase();
+ assert.equal(x.calls[0].restoreId,x.calls[1].restoreId);assert.equal(x.calls[1].app,'mea');assert.equal(x.cx.meaPassForApi().email,email);
+ const y=fixture({answers:[{data:{...data,app:'jamb'}}]});await y.cx.restoreMeaPurchase();assert.equal(y.store.has('access'),false);assert.equal(y.calls.length,1);
+});
+test('MEA rejects future retry timestamps and storage/profile changes before granting',async()=>{
+ const data={...grant,app:'mea',restored:true,paidAt:new Date(Date.now()-1000).toISOString()};
+ let x;x=fixture({answers:[()=>{x.cx.S.currentUser='Other';return {data}}]});
+ x.store.set('mea-pending-restore-v1',{email,reference:'MEA-receipt',createdAt:Date.now()+60000,id:secret});
+ await x.cx.restoreMeaPurchase();assert.notEqual(x.calls[0].restoreId,secret);assert.equal(x.store.has('access'),false);
+ const y=fixture({fail:'mea-pending-restore-v1'});await y.cx.restoreMeaPurchase();assert.equal(y.calls.length,0);
+});
